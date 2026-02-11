@@ -1,0 +1,33 @@
+
+# R / RStudio
+
+.Rhistory
+
+.RData
+
+.Rproj.user/
+
+
+
+# Rendered outputs (big)
+
+*.nb.html
+
+*.html
+
+
+
+# Logs / scheduler
+
+*.log
+
+*.out
+
+*.err
+
+
+
+# Editor backups
+
+*~
+

@@ -1,0 +1,414 @@
+---
+title: "fgsea"
+output: html_notebook
+---
+
+0. load 
+```{r, warning=FALSE}
+# install
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+BiocManager::install("fgsea")
+BiocManager::install('DOSE')
+#BiocManager::install("clusterProfiler")
+install.packages('GSA')
+BiocManager::install("biomaRt")
+biocLite("clusterProfiler", lib = "~/R/3.4/clusterProfiler")
+
+# libraries
+library(fgsea)
+library(ggplot2)
+library(patchwork)
+#library(clusterProfiler) 
+library(DOSE)
+library(dplyr)
+library(biomaRt)
+library(tidyverse)
+library(GSA)
+
+# expresGSA# expression objects
+EXP_PATH <- ('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/4_DEG/SVA/')
+expression_objects <- list.files(path=EXP_PATH, pattern='names_clean.csv')
+
+# gene sets
+GENE_SET_PATH <- ('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/ghre_lep_sema_RNAseq/iAstro_NGN2_iGABA_0723/4_GSEA/data/geneSets/nadineGeneSet_noRepeats/') 
+geneset_files <- list.files(path = GENE_SET_PATH, pattern = '.gmt')
+
+# OUTFILES
+OUT_DIR <- ('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/013025')
+
+```
+
+1. Create fgsea results file for e/ geneset * e/ expression object
+```{r, warning=F}
+geneset_files_subset <- geneset_files[10:12] # think there is problem in lipoprotein gene set so skipping it
+
+# for each geneset in dir
+for (i in seq_along(geneset_files_subset)) {
+  gmt <- GSA.read.gmt(file.path(GENE_SET_PATH, geneset_files_subset[i]))
+  gmt.set <- geneset_files_subset[i]
+
+  # for each DEG object
+  for (j in seq_along(expression_objects)) {
+    
+    # get gene set pathways
+    pathways <- gmtPathways(file.path(GENE_SET_PATH, gmt.set))
+    
+    # get expression data & convert ensembl --> hgnc
+    expression_data <- read.csv(file.path(EXP_PATH, expression_objects[j]), header = TRUE) #stringsAsFactors = FALSE)
+    
+    
+    # get ranks and write out
+    ranks <- expression_data[,c("hgnc_symbol","logFC")]
+    fgsea_name_modified <- gsub(pattern = "DEG_response_|\\.txt", replacement = "", x = expression_objects[j])
+    fgsea_filename_txt <- paste(gsub(pattern = "\\.gmt", replacement = "", x = gmt.set), fgsea_name_modified, "fgsea.csv", sep = "_")
+    fgsea_filepath_txt <- file.path(OUT_DIR, fgsea_filename_txt)
+    rank_filename <- paste(gsub(pattern = "\\.gmt", replacement = "", x = gmt.set), fgsea_name_modified, "rank.csv", sep = "_")
+    rank_filepath <- file.path(OUT_DIR, rank_filename)
+    write.csv(ranks, rank_filepath, row.names = FALSE )
+
+    # continue w/ fgsea analysis 
+    ranks <- setNames(ranks$logFC, ranks$hgnc_symbol)
+    fgsea_results <- fgsea(pathways = pathways, stats = ranks, minSize = 15, maxSize = 500)
+    fgsea_results_sorted <- fgsea_results[order(fgsea_results$padj), ]
+
+    # Process the fgsea results to make them suitable for writing to a CSV file
+    # Convert list columns to character strings, if needed, for example:
+    if ("leadingEdge" %in% names(fgsea_results_sorted)) {
+      fgsea_results_sorted$leadingEdge <- sapply(fgsea_results_sorted$leadingEdge, paste, collapse = ", ")
+    }
+
+
+    # write out fgsea results
+    write.csv(fgsea_results_sorted, fgsea_filepath_txt, row.names = FALSE)
+  }
+}
+
+```
+
+2. Read in fgsea results, get top pathways, plot individually by gene set (NES and BH-adjust pval)
+```{r, warning=FALSE}
+
+fgsea_files <- list.files(path = OUT_DIR, pattern = "_fgsea\\.csv$",  full.names = TRUE)
+FIGURE_DIR <- '/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/5_GSEA/figures'
+  
+for (i in 1:length(fgsea_files)) {
+  current.file.name <- fgsea_files[i]
+  current.file <- read.csv(current.file.name)
+      
+  pathUp <- current.file$pathway[current.file$NES > 0 & current.file$padj <= 0.05]
+  pathDown <- current.file$pathway[current.file$NES < 0 & current.file$padj <= 0.05]
+  topPath <- c(pathUp, pathDown)
+    
+   # Filter
+  filtered_results <- current.file[current.file$pathway %in% topPath,]
+      
+  # Adding a column for significance based on p-value; adjust thresholds as necessary
+  filtered_results$Significance <- ifelse(filtered_results$padj <= 0.01, "Highly Significant",
+                                              ifelse(filtered_results$padj <= 0.05, "Significant", "Not Significant"))
+      
+  # Plot with colored bars, correctly transforming p-value for the plot
+  p <- ggplot(filtered_results, aes(x = reorder(pathway, padj), y = -log10(padj), fill = Significance)) +
+    geom_bar(stat = "identity") +
+      coord_flip() +
+      scale_fill_manual(values = c("Highly Significant" = "red", "Significant" = "blue", "Not Significant" = "grey")) +
+      theme_minimal() +
+      labs(x = "Pathway", y = "-log10(p-value)", title = paste("Significance of Top Pathways -", basename(current.file.name))) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.title = element_blank())
+    
+      # Construct the output file name based on the current file name correctly
+      output_file_name <- paste0(FIGURE_DIR, "/", sub(".csv$", "_NES_padj_plot.pdf", basename(current.file.name)))
+      
+      # Save the plot
+      ggsave(output_file_name, plot = p, device = "pdf", width = 11, height = 8.5)
+}
+
+
+
+```
+
+
+3. Aggregate individual pathway results and plot COMBINED as BUBBLE PLOT
+```{r}
+fgsea_files <- list.files(path = OUT_DIR, pattern = "_fgsea\\.csv$", full.names = TRUE)
+
+# Initialize an empty data frame to store aggregated results
+aggregated_results <- tibble()
+    
+    for (file_name in fgsea_files) {
+  # Read the current fgsea results file
+  fgsea_results <- read.csv(file_name)
+  
+  # Filter based on p-value and get ES for top pathways, including pval column this time
+  top_pathways <- fgsea_results %>%
+    dplyr::filter(pval <= 0.05) %>%
+    dplyr::select(pathway, ES, pval)  # Include pval column here
+  
+  if (nrow(top_pathways) > 0) {
+    # Add source file info to distinguish different gene sets/expression objects
+    top_pathways$source_file <- basename(file_name)
+    
+    # Append to the aggregated results
+    aggregated_results <- dplyr::bind_rows(aggregated_results, top_pathways)
+  }
+
+}
+
+# Check if the aggregated_results is not empty before proceeding
+if (nrow(aggregated_results) > 0) {
+  
+  # Continue with subsequent analysis or plotting
+} else {
+  message("No significant pathways were found across all files.")
+}
+
+# Step 2: Plot Aggregated Results (p <= 0.05)
+p <- ggplot(aggregated_results, aes(x = reorder(pathway, ES), y = ES, color = -log10(pval))) +
+  geom_point(size = 5) +  # Use geom_point for dots
+  scale_color_gradient(low = "blue", high = "red") +  # Blue for non-significant, red for significant
+  coord_flip() +
+  theme_minimal() +
+  labs(x = "Pathway", y = "Enrichment Score (ES)", title = "Pathway Enrichment Scores and Significance",
+       color = "-log10(p-value)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Save the plot
+output_file_name <- file.path(FIGURE_DIR, "ES_pval_plot.pdf")
+ggsave(output_file_name, plot = p, device = "pdf", width = 11, height = 8.5)
+
+# Step 2b: Plot Aggregated Results (p <= 0.???)
+threshold <- 0.0001 #change, play around
+aggregated_results_highlySig <- filter(aggregated_results, aggregated_results$pval <=threshold)
+
+p <- ggplot(aggregated_results_highlySig, aes(x = reorder(pathway, ES), y = ES, color = pval)) +
+  geom_point(size = 5) +  # Use geom_point for dots
+  scale_color_gradient(low = "blue", high = "red", limits = c(NA, threshold)) +  # Red for significant (low p-value), blue for non-significant
+  coord_flip() +
+  theme_minimal() +
+  labs(x = "Pathway", y = "Enrichment Score (ES)", title = "Pathway Enrichment Scores and Significance",
+       color = "p-value") +
+  theme(
+    axis.text.y = element_text(size = 7, angle = 0, hjust = 1),  # Adjust text size and angle for y-axis labels
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right"
+  )
+
+# Save the plot
+output_file_name <- file.path(FIGURE_DIR, "ES_pval_0.0001_plot.pdf")
+ggsave(output_file_name, plot = p, device = "pdf", width = 11, height = 8.5)
+
+
+
+
+
+```
+
+
+4. For just behavior gene set, make one plot of NES significant pathways that includes all cell types. Color code by cell types 
+```{r}
+fgsea_files_all <- list.files(path = OUT_DIR, pattern = "_fgsea.csv", full.names = TRUE)
+fgsea_files_behavior <- fgsea_files_all[grepl("behavior_", fgsea_files_all)]
+
+aggregated_behavior <- tibble()
+
+# Initialize an empty dataframe for aggregated results
+aggregated_behavior <- data.frame()
+
+# Loop through each file, read the data, extract the cell type and condition, and add it to the dataframe
+for (file in geneset_files) {
+  current_file <- read.csv(file)
+  
+  # Extract the cell type and condition using regular expressions
+  cell_type <- regmatches(file, regexpr("iAstro|iGABA|iGlut", file))
+  condition <- regmatches(file, regexpr("ghre_v_veh|lep_v_veh|sema_v_veh", file))
+  
+  # Check if the cell_type and condition are found, otherwise assign NA
+  if (length(cell_type) == 0) cell_type <- NA
+  if (length(condition) == 0) condition <- NA
+  
+  # Add the cell type and condition to the dataframe
+  current_file$cellType <- cell_type
+  current_file$Condition <- condition
+  
+  # Filter based on p-value and get ES for top pathways, including pval column this time
+  top_pathways <- current_file %>%
+    dplyr::filter(padj <= 0.05) %>%
+    dplyr::select(pathway, NES, padj, cellType, Condition)
+  
+  # Bind the filtered data to the aggregated_behavior dataframe
+  if (nrow(top_pathways) > 0) {
+    aggregated_behavior <- dplyr::bind_rows(aggregated_behavior, top_pathways)
+  }
+}
+
+# Display the aggregated results
+head(aggregated_behavior)
+
+
+library(ggplot2)
+
+# Ensure that 'pathway' is treated as a factor
+aggregated_behavior$pathway <- factor(aggregated_behavior$pathway)
+
+# Create the bubble plot with a vertical line at x = 0
+p <- ggplot(aggregated_behavior, aes(x = NES, y = pathway, color = cellType, shape = Condition)) + 
+  geom_jitter(alpha = 0.7, width = 0.2, height = 0.2) +
+  geom_vline(xintercept = 0, linetype = "solid", color = "darkgrey") +
+  labs(title = "Normalized Enrichment Score (NES) for Behavior Gene Set",
+       x = "Normalized Enrichment Score (NES)",
+       y = "Pathway") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.text.y = element_text(margin = margin(r = 10)), # Increase spacing of y-axis labels
+    plot.margin = unit(c(1, 1, 2, 2), "cm")  # Increase spacing around the plot
+  )
+
+# Save the plot
+ggsave(filename = file.path(FIGURE_DIR, "behavior_allCellTypes_allConditions.png"), plot = p, width = 10, height = 8)
+
+
+```
+
+5. Plot pathway manhattan
+# get data & plot over all doses 
+```{r}
+# read in fgsea results
+RESULTS_DIR <- '/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/5_GSEA/'
+fgsea_files_all <- list.files(path = RESULTS_DIR, pattern = "_fgsea.csv", full.names = TRUE)
+
+dose <- c('one_uM', 'oneHundred_nm', 'oneHundred_uM')
+
+get_aggregated_sema_results <- function(dose) {
+  # Initialize an empty tibble for the aggregated results
+  aggregated_sema_cellType <- tibble::tibble()
+  
+  # Filter files for the specific cell type using a stricter pattern
+  filtered_files <- fgsea_files_all[grepl(paste0("_", dose, "_sema_v_veh_SV_fgsea\\.csv$"), fgsea_files_all)]
+
+  # Debugging output
+  print(paste("Processing files for:", dose))
+  print(filtered_files)
+
+  # Loop through only the filtered files
+  for (file in filtered_files) {
+    # Read the current file
+    current_file <- read.csv(file, header = TRUE)
+    
+    # Add the cell type information to the dataframe
+    current_file$dosage <- dose
+    
+    # Extract the geneset filename without the full path
+    geneset_file_name <- basename(file)  # Extracts just the filename
+    
+    # Add the geneset file name as a new column
+    current_file$genesetFile <- geneset_file_name
+    current_file$genesetFile <- sub("_.*", "", geneset_file_name)
+    
+    # Filter significant pathways and select relevant columns
+    top_pathways <- current_file %>%
+      dplyr::select(pathway, NES, padj, cellType, genesetFile)
+
+    # Bind the filtered data to the aggregated tibble
+    if (nrow(top_pathways) > 0) {
+      aggregated_sema_dose <- dplyr::bind_rows(aggregated_sema_dose, top_pathways)
+    }
+  }
+  
+  # Return the aggregated results
+  return(aggregated_sema_cellType)
+}
+
+# Call the function for each cell type
+one_uM <- get_aggregated_sema_results('one_uM')
+oneHundred_nm <- get_aggregated_sema_results('oneHundred_nm')
+oneHundred_uM_results <- get_aggregated_sema_results('oneHundred_uM')
+
+# Combine results from all cell types
+all_results <- dplyr::bind_rows(one_uM, oneHundred_nm, oneHundred_uM_results)
+
+# Save the results to a CSV file
+write.csv(all_results, file = "aggregated_sema_dose_results_padj0.05.csv", row.names = FALSE)
+
+# Print the combined results
+print(all_results)
+
+```
+```{r}
+# Define specific colors for each geneset category
+catcols <- c(
+  "behavior" = "#8c3800",     # brown
+  "disorder" = "#3C4347",     # darkgrey
+  "connectivity" = "#e0a81c", # mustard
+  "head" = "#702658",         # purple
+  "neural" = "#004878",       # blue
+  "postsynapse" = "#486030",  # darkgreen
+  "presynapse" = "#a8c018",   # lightgreen
+  "synapse" = "#5c9340",      # green
+  "immune" = "#FF5733",       # red-orange
+  "immuno" = "#33FFBD",       # cyan-green
+  "stress" = "#FF33E6",       # pink
+  "neuro" = "#B833FF",        # violet
+  "lipid" = "#FFD700",        # gold
+  "cholesterol" = "#FFA500",  # orange
+  "cell death" = "#800000",    # maroon
+  "disorder-ad" = 'lightblue'
+)
+
+# Compute -log10 FDR for size scaling
+all_results$logFDR <- -log10(all_results$padj)
+
+# Categorize as "More Down than Expected" or "More Up than Expected"
+all_results$direction <- ifelse(all_results$NES < 0, "More Down than Expected", "More Up than Expected")
+
+# Ensure all categories in the data have assigned colors
+unique_categories <- unique(all_results$genesetFile)
+missing_categories <- setdiff(unique_categories, names(catcols))
+
+# If any categories are missing, print a warning
+if (length(missing_categories) > 0) {
+  warning("The following categories are missing colors: ", paste(missing_categories, collapse=", "))
+}
+
+# Remove NA values before plotting
+all_results <- all_results %>% filter(!is.na(logFDR), !is.na(pathway))
+
+# Create the plot with manually assigned colors
+p <- ggplot(all_results, aes(x = pathway, y = logFDR, size = logFDR, color = genesetFile)) +
+  geom_point(alpha = 0.8) +  # Adjust transparency
+  facet_wrap(~ direction, scales = "free_x") +  # Two facets for up/down regulation
+  scale_color_manual(values = catcols) +  # Use manually assigned colors
+  scale_size(range = c(3, 10)) +  # Adjust point size range
+  geom_hline(yintercept = -log10(0.05), color = "red", linetype = "solid") +  # Threshold line
+  theme_classic() +  # Use a classic theme with a white background
+  theme(
+    panel.background = element_rect(fill = "white", color = "black"),  # White background with a border
+    axis.text.x = element_blank(),  # Hide x-axis labels like the example
+    axis.ticks.x = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(size = 16, face = "bold"), # Larger facet labels
+    plot.margin = margin(15, 15, 15, 15, "pt"),  # Add padding to prevent cutoff
+    legend.position = "bottom",  # Move legend below
+    legend.title = element_text(size = 14, face = "bold"),
+    legend.text = element_text(size = 12)
+  ) +
+  labs(
+    x = NULL, 
+    y = "-log10 (FDR)", 
+    color = "Gene Set\nCategory", 
+    size = "Significance",
+    title='fGSEA pathways: 100nm v. 1um v. 100uM sema'
+  )
+
+# Print the plot
+print(p)
+
+# Define output file path
+output_file <- "/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/ghre_lep_sema_RNAseq/iAstro_NGN2_iGABA_0723/4_GSEA/012225/figures/nadine_manual_colors_geneset.png"
+
+# Save plot with increased width and height to prevent cutoff
+ggsave(output_file, p, width = 12, height = 6, dpi = 300)
+
+```
+

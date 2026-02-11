@@ -1,0 +1,404 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+# import libs
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- IMPORT LIBRARIES
+
+# Only install package if it's not already installed
+install_if_missing <- function(package_name) {
+  if (!require(package_name, character.only = TRUE, quietly = TRUE)) {
+    install.packages(package_name, dependencies = TRUE)
+  }
+}
+
+# Bioconductor packages
+if (!require("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# Install Bioconductor packages if not already installed
+if (!require("limma", quietly = TRUE)) {
+  BiocManager::install("limma")
+}
+if (!require("edgeR", quietly = TRUE)) {
+  BiocManager::install("edgeR")
+}
+if (!require("variancePartition", quietly = TRUE)) {
+  BiocManager::install("variancePartition")
+}
+if (!require("RUVSeq", quietly = TRUE)) {
+  BiocManager::install("RUVSeq")
+}
+if (!require("sva", quietly = TRUE)) {
+  BiocManager::install("sva")
+}
+
+# Install CRAN packages if not already installed
+install_if_missing("EnhancedVolcano")
+install_if_missing("dplyr")
+install_if_missing("tibble")
+install_if_missing("data.table")
+install_if_missing("tidyverse")
+install_if_missing("ggfortify")
+install_if_missing("ggplot2")
+install_if_missing("pheatmap")
+install_if_missing("RColorBrewer")
+install_if_missing("biomaRt")
+
+# Load libraries
+library(variancePartition)
+library(limma)
+library(readr)
+library(edgeR)
+library(sva)
+library(RUVSeq)
+#library(EnhancedVolcano)
+library(dplyr)
+library(tibble)
+library(data.table)
+library(tidyverse)
+library(ggfortify)
+library(ggplot2)
+library(pheatmap)
+library(RColorBrewer)
+library(biomaRt)
+library(ggrepel)
+
+
+
+```
+
+
+# GET COUNTS
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- IMPORT RAW COUNTS DATA
+# import data & annotations
+BASE_DIR <- ('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/')
+COUNTS_DIR <- sprintf(paste0(BASE_DIR, 'data/3_counts/count_matrices'))
+setwd(COUNTS_DIR)
+
+gene_counts.df.numeric <- as.data.frame(fread(paste0(COUNTS_DIR, '/RawCountMatrix_final.txt')), row.names = TRUE) 
+annotations.df <- read.csv("/gpfs/gibbs/pi/huckins/ekw28/resources/gene_annotations.csv")
+
+
+# Connect to Ensembl
+ensembl <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+
+# Extract the GeneID column
+gene_ids <- gene_counts.df.numeric$GeneID
+
+# Query Ensembl to get the Ensembl gene IDs corresponding to Entrez gene IDs
+gene_annotations <- getBM(attributes = c('entrezgene_id', 'ensembl_gene_id'),
+                          filters = 'entrezgene_id', 
+                          values = gene_ids, 
+                          mart = ensembl)
+
+# Merge gene counts with the annotations based on Entrez gene IDs
+gene_counts.df <- merge(gene_counts.df.numeric, gene_annotations, by.x = "GeneID", by.y = "entrezgene_id", all.x = TRUE)
+
+# View the merged data
+head(gene_counts.df)
+
+# pick subset of annotation data that we want & merge w/ counts
+annotations.df <- subset(annotations.df, select=c(ensembl, Chromosome, Gene_name, description))
+colnames(annotations.df)[colnames(annotations.df) == 'ensembl'] <- 'ensembl_gene_id'
+gene_counts.df <- merge(gene_counts.df, annotations.df, by = "ensembl_gene_id", all.x = TRUE)
+
+# This adds a suffix to make row names unique
+gene_counts.df$ensembl_gene_id <- make.unique(gene_counts.df$ensembl_gene_id)
+
+# make the ensmbl ID into the row name
+gene_counts.df <- gene_counts.df[!is.na(gene_counts.df$ensembl_gene_id), ]
+rownames(gene_counts.df) <- gene_counts.df$ensembl_gene_id
+subset(gene_counts.df, select = -ensembl_gene_id)
+
+# edit sample name that was written inconsistently 
+colnames(gene_counts.df)[colnames(gene_counts.df) == 'X5.A1A'] <- 'X5.A1.A'
+
+# remove leading "X" 
+colnames(gene_counts.df) <- gsub("X", "", colnames(gene_counts.df))
+colnames(gene_counts.df)
+```
+
+
+# CREATE METAS
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- CREATE METADATA CSV
+# get sample names file
+sampleNames_txt <- read.delim('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/0_sample_list.txt', sep=' ', header=FALSE)
+sampleNames_vec <- as.character(sampleNames_txt)
+
+nSamples <- length(sampleNames_vec)
+
+# Create a metadata data frame with columns initialized to NA of appropriate types
+metadata.df <- data.frame(
+  sampleName = rep(NA_character_, nSamples),  # Use NA_character_ for character columns
+  Donor = rep(NA_character_, nSamples),
+  Dosage = rep(NA_character_, nSamples),
+  Well = rep(NA_character_, nSamples),
+  RQN = rep(NA_complex_, nSamples),
+  RNAconc = rep(NA_complex_, nSamples),
+  stringsAsFactors = FALSE)  
+
+
+# fill first col w/ sample ids
+metadata.df$sampleName <- sampleNames_vec
+
+## fill other cols using coded sampleName
+# donor
+metadata.df$Donor[substr(metadata.df$sampleName, 1, 1) == "K"] <- 'Kolf2.2J'
+metadata.df$Donor[substr(metadata.df$sampleName, 1, 1) == "5"] <- '553'
+metadata.df$Donor[substr(metadata.df$sampleName, 1, 1) == "2"] <- '2607'
+
+# dosage
+metadata.df$Dosage[substr(metadata.df$sampleName, 6, 6) == "A"] <- 'A' # veh
+metadata.df$Dosage[substr(metadata.df$sampleName, 6, 6) == "B"] <- 'B' # 100u<
+metadata.df$Dosage[substr(metadata.df$sampleName, 6, 6) == "C"] <- 'C' # 1uM
+metadata.df$Dosage[substr(metadata.df$sampleName, 6, 6) == "D"] <- 'D' #100nM 
+
+
+# well 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "A1"] <- 'A1' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "A2"] <- 'A2' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "A3"] <- 'A3' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "A4"] <- 'A4' 
+
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "B1"] <- 'B1' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "B2"] <- 'B2' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "B3"] <- 'B3' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "B4"] <- 'B4' 
+
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "C1"] <- 'C1' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "C2"] <- 'C2' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "C3"] <- 'C3' 
+metadata.df$Well[substr(metadata.df$sampleName, 3, 4) == "C4"] <- 'C4' 
+
+# add RQN and [RNA]
+ygca_qc <- read.delim('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/0_RQ30814_MasterQC.csv', sep = ',')
+for (i in 1:nSamples){
+  current_sample <- ygca_qc$Sample.Name[i]
+  metadata.df$RQN[metadata.df$sampleName == current_sample] <- ygca_qc$RQN[ygca_qc$Sample.Name == current_sample]
+  metadata.df$RNAconc[metadata.df$sampleName == current_sample] <- ygca_qc$Nanodrop.Conc...ng.ul.[ygca_qc$Sample.Name == current_sample]
+}
+
+```
+
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- REMOVE LOW CPM GENES
+# this takes away bias
+#  if a gene is expressed in 1 transcript but doubles, it's not important but
+#  the analysis will think it is. So we should remove it.
+# THIS ANALYSIS: we want genes with at least 20 counts in at least 2 of our conditions
+
+# make sure all data in gene_counts.df is numeric (ie no gene name, description, or chromosome cols); also remove GeneID
+colnames(gene_counts.df.numeric)
+head(gene_counts.df.numeric)
+
+# convert to matrix
+gene_counts.mtx <- as.matrix(gene_counts.df.numeric)
+
+# run cpm 
+gene_cpm.mtx <- cpm(gene_counts.mtx)
+
+
+# high pass filter
+genes_over_cpm_threshold.mtx <- gene_cpm.mtx > 0.5 # 0.5 is our threshold; this returns a matrix of booleans 
+
+# how many of the samples have cpm >0.5 for each gene?
+samples_over_thresh.int <- rowSums(genes_over_cpm_threshold.mtx)
+
+# subset the matrix only for the genes that are >0.5 cpm in more than 2 samples
+keep.samples <- samples_over_thresh.int > 2
+gene_counts_aftercpm.df <- gene_counts.df[keep.samples,]
+
+## write out 
+write.table(gene_counts_aftercpm.df, paste0(COUNTS_DIR, "gene_counts_aftercpm.df.csv"), sep=",", quote=F, row.names=T)
+
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- DGE OBJECT CREATION
+# The DGElist holds all of the data you want to analyze including:
+#    counts, library size to normalize to, normalization factors, experimental
+#    conditions, gene annotations
+
+# convert counts to numeric matrix to pass to DGEList
+gene_counts_aftercpm.df.numeric <- as.data.frame(subset(gene_counts_aftercpm.df, select = -c(GeneID, description, Chromosome, ensembl_gene_id, Gene_name)))
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric %>% mutate_all(as.numeric)
+gene_counts_aftercpm.mtx <- as.matrix(gene_counts_aftercpm.df.numeric)
+data.dge <-  DGEList(gene_counts_aftercpm.mtx) 
+
+# add experimental condition metadata to the object
+data.dge$samples$group <- metadata.df$Dosage 
+
+## add annotation data to the dge object
+# match the annotations to the dge list object rownames
+annotations.df <- annotations.df[match(rownames(data.dge), annotations.df$ensembl_gene_id),]
+data.dge$genes <- annotations.df
+
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- TMM NORMALIZATION
+# TMM normalizes library sizes. If you do RNA seq on 2 samples and happen to get
+# better reads on one, it will have a bigger library size.
+# TMM accounts for this by defining the right library size, and then normalizing
+# all other library sizes to that one. So it may multiply libraries that are
+# too small by, say, 1.3, and those that are too large by, say, 0.8
+
+data.dge <- calcNormFactors(data.dge) 
+
+# shows how each library size was normalized
+data.dge$samples$norm.factors 
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- DESIGN MATRIX
+metadata.df$Dosage <- factor(metadata.df$Dosage)
+
+# refactor reference level (to compare against veh)
+metadata.df$Dosage <- relevel(metadata.df$Dosage, ref = 'A')
+
+# define models (ie what to regress out)
+design_matrix <- model.matrix( ~ 0 + Dosage + Donor, data = metadata.df) 
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- VOOM TRANSFORM
+# voom is a limma function that transforms the data into log2cpm which is what
+# the limma package uses for RNA seq analysis. This allows your data to be
+# in the right format for limma's math. 
+data.voom <- voom(counts=data.dge, design=design_matrix, plot=FALSE) 
+
+# write voom transformed dge objects 
+write.csv(data.voom, paste0(BASE_DIR, 'data/4_DEG/data_voom_DGE.csv'))
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- LM FIT
+# We have a general model that explains RNA expression and we want to fit our
+# data to that model. This allows us to use limma to make contrasts
+
+# set rownames as ensembl
+rownames(data.voom) <- data.voom$ensembl
+data.voom <- data.voom[ , !(names(data.voom) %in% c("ensembl"))]
+
+# lmfit
+data.fit <- lmFit(object=data.voom, design=design_matrix) #, correlation = cor_consensus_iGABA) 
+
+```
+
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- CONTRAST MATRIX
+## make contrast to assess effects of different treatments 
+
+# DOSAGE KEY: 
+# A = veh
+# B = 100uM
+# C = 1uM 
+# D = 100nM 
+
+cm <-makeContrasts( 
+   B_v_veh = DosageB - DosageA, # 100um v veh. 
+   C_v_veh = DosageC - DosageA, #1uM v. veh
+   D_v_veh = DosageD - DosageA, # 100nm v. veh
+  levels=design_matrix)
+
+
+
+# add contrasts to the Lmfit object. 
+fit <- contrasts.fit(data.fit, cm)
+
+
+# perform bayes shrinkage to the analysis and estimate modified t and p values
+fit.eBayes <- eBayes(fit)
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------  FIND DEGs
+# find most differentially expressed genes
+DGE_B_v_veh <- topTable(fit.eBayes, coef="B_v_veh", n=80000)
+DGE_C_v_veh <- topTable(fit.eBayes, coef="C_v_veh", n=80000) 
+DGE_D_v_veh <- topTable(fit.eBayes, coef="D_v_veh", n=80000) 
+
+# make DGE object col for ensembl (currently ensembl is rownames) 
+DGE_B_v_veh <- rownames_to_column(DGE_B_v_veh, var = "ensembl")
+DGE_C_v_veh <- rownames_to_column(DGE_C_v_veh, var = "ensembl")
+DGE_D_v_veh <- rownames_to_column(DGE_D_v_veh, var = "ensembl")
+
+# add annotations to the table
+DGE_B_v_veh <- merge(DGE_B_v_veh, annotations.df, 
+                             by.x="ensembl_gene_id", by.y="ensembl_gene_id")
+DGE_C_v_veh <- merge(DGE_C_v_veh, annotations.df, by.x="ensembl_gene_id",
+                              by.y="ensembl_gene_id")
+DGE_D_v_veh <- merge(DGE_D_v_veh, annotations.df, by.x="ensembl_gene_id",
+                              by.y="ensembl_gene_id")
+
+
+# save DEGs
+write.table(DGE_B_v_veh, paste0(BASE_DIR, 'data/4_DEG/DEG_100um_v_veh_noSV.csv', sep=","))
+write.table(DGE_C_v_veh, paste0(BASE_DIR, 'data/4_DEG/DEG_1uM_v_veh_noSV.csv', sep=","))
+write.table(DGE_D_v_veh, paste0(BASE_DIR, "data/4_DEG/DEG_100nm_v_veh_noSV.csv", sep=","))
+
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- EXTRACT SIG DEGS
+# Correct file path with the extra comma in the filename
+DGE_B_v_veh <- read.csv(paste0(BASE_DIR, "data/4_DEG/DEG_100um_v_veh_noSV.csv,"), sep = ",")
+DGE_C_v_veh <- read.csv(paste0(BASE_DIR, "data/4_DEG/DEG_10um_v_veh_noSV.csv,"), sep = ",")
+DGE_D_v_veh <- read.csv(paste0(BASE_DIR, "data/4_DEG/DEG_100nm_v_veh_noSV.csv,"), sep = ",")
+
+
+sigDGE_B_v_veh <- DGE_B_v_veh[DGE_B_v_veh$adj.P.Val <= 0.05, ]
+sigDGE_C_v_veh <- DGE_C_v_veh[DGE_C_v_veh$adj.P.Val <= 0.05, ]
+sigDGE_D_v_veh <- DGE_D_v_veh[DGE_D_v_veh$adj.P.Val <= 0.05, ] 
+
+nom_sigDGE_B_v_veh <- DGE_B_v_veh[DGE_B_v_veh$P.Value <= 0.001, ] %>% na.omit(nom_sigDGE_B_v_veh)
+nom_sigDGE_C_v_veh <- DGE_C_v_veh[DGE_C_v_veh$P.Value <= 0.001, ] %>% na.omit(nom_sigDGE_C_v_veh)
+nom_sigDGE_D_v_veh <- DGE_D_v_veh[DGE_D_v_veh$P.Value <= 0.001, ]  %>% na.omit(nom_sigDGE_D_v_veh)
+
+```
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- PLOT F(X)
+makeVolcanoPlotAndSave <- function(df, title = "Volcano Plot", filename = "volcano_plot.png", BASE_DIR = getwd()) {
+  df$negLogPval <- -log10(df$P.Value)
+  
+  # Create the volcano plot using ggplot2
+  p <- ggplot(df, aes(x = logFC, y = negLogPval)) +
+    geom_point(alpha = 0.5) +
+    geom_text_repel(aes(label = Gene_name.y), 
+                    box.padding = 0.35, 
+                    point.padding = 0.5,
+                    segment.color = 'grey50') +
+    labs(title = title, x = "Log2 Fold Change", y = "-Log10 P-Value") +
+    theme_minimal() +
+    theme(legend.position = 'top',
+          panel.background = element_rect(fill = "white")) # Set the panel background to white
+  
+  # Display the plot
+  print(p)
+  
+  # Save the plot to the specified path
+  ggsave(filename = filename, plot = p, width = 10, height = 8, dpi = 300, path = file.path(BASE_DIR, '4_DEG/figures/'))
+}
+
+# Example function calls with corrected arguments
+makeVolcanoPlotAndSave(nom_sigDGE_B_v_veh, "100um sema v. Veh, p< 0.001, no test correction", "100um_sema_volcano_noSVA_noCorrection.png")
+makeVolcanoPlotAndSave(nom_sigDGE_C_v_veh, "1um sema v. Veh, p< 0.001, no test correction", "1um_sema_volcano_noSVA_noCorrection.png")
+makeVolcanoPlotAndSave(nom_sigDGE_D_v_veh, "100nm sema v. Veh, p< 0.001, no test correction", "100nm_sema_volcano_noSVA_noCorrection.png")
+
+
+```

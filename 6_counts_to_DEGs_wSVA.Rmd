@@ -1,0 +1,1087 @@
+---
+title: "counts to DEGs w/ SVA and VP"
+output: html_notebook
+---
+
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- IMPORT LIBRARIES
+
+# Only install package if it's not already installed
+install_if_missing <- function(package_name) {
+  if (!require(package_name, character.only = TRUE, quietly = TRUE)) {
+    install.packages(package_name, dependencies = TRUE)
+  }
+}
+
+# Bioconductor packages
+if (!require("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# Install Bioconductor packages if not already installed
+if (!require("limma", quietly = TRUE)) {
+  BiocManager::install("limma")
+}
+if (!require("edgeR", quietly = TRUE)) {
+  BiocManager::install("edgeR")
+}
+if (!require("variancePartition", quietly = TRUE)) {
+  BiocManager::install("variancePartition")
+}
+if (!require("RUVSeq", quietly = TRUE)) {
+  BiocManager::install("RUVSeq")
+}
+if (!require("sva", quietly = TRUE)) {
+  BiocManager::install("sva")
+}
+
+# Install CRAN packages if not already installed
+install_if_missing("dplyr")
+install_if_missing("tibble")
+install_if_missing("data.table")
+install_if_missing("tidyverse")
+install_if_missing("ggfortify")
+install_if_missing("ggplot2")
+install_if_missing("pheatmap")
+install_if_missing("RColorBrewer")
+install_if_missing("biomaRt")
+install_if_missing("sva")
+
+
+# Load libraries
+#library(variancePartition)
+library(limma)
+library(readr)
+library(edgeR)
+library(sva)
+library(RUVSeq)
+library(dplyr)
+library(tibble)
+library(data.table)
+library(tidyverse)
+library(ggfortify)
+library(ggplot2)
+library(pheatmap)
+library(RColorBrewer)
+library(biomaRt)
+library(DESeq2)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(ggplot2)
+library(ggrepel)
+
+#Huanyao's functions
+source("/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/reanalyze_june_2025/huanyao_bulkRNAseq_scripts/DE_functions.R")
+
+```
+
+# read in counts, metas, and DGE objects 
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- SETUP
+RESULTS_DIR <- "/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/0625"
+
+# --------------------------------------------------------------------------- READ IN RAW COUNTS
+Rawdata_w_geneIDs <- read_delim('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/3_counts/count_matrices/RawCountMatrix_final.txt')
+
+# Set gene IDs as rownames and remove GeneID column
+Rawdata_no_geneIDs <- subset(Rawdata_w_geneIDs, select = -c(GeneID))
+rownames(Rawdata_no_geneIDs) <- Rawdata_w_geneIDs$GeneID
+
+# Compute library sizes
+Libsize <- colSums(Rawdata_no_geneIDs)
+
+# --------------------------------------------------------------------------- READ IN METADATA
+metadata.df <- read.csv('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/3_counts/metadata.csv', header = TRUE)
+metadata.df <- metadata.df[, !(colnames(metadata.df) %in% c('RQN', 'RNAconc'))]  # Drop unused columns
+
+# Recode Dosage from letter to label
+metadata.df$Dosage <- recode(metadata.df$Dosage,
+                              "A" = "veh",
+                              "B" = "100uM",
+                              "C" = "1uM",
+                              "D" = "100nM")
+
+# Convert other factors to numeric
+metadata.df$Donor <- as.numeric(factor(metadata.df$Donor))
+metadata.df$Well  <- as.numeric(factor(metadata.df$Well))
+
+
+```
+
+# add 6/18
+#voom model matrix
+```{r}
+metadata <- metadata.df
+
+# --------------------------------------------------------------------------- DESIGN MATRIX
+metadata.df$Dosage <- factor(metadata.df$Dosage, levels = c("veh", "100nM", "1uM", "100uM"))
+design <- model.matrix(~0 + Dosage, data = metadata.df)
+colnames(design) <- make.names(colnames(design))  # Make R-safe column names
+
+# --------------------------------------------------------------------------- BUILD DGE OBJECT
+data_DGE <- DGEdata_build(
+  Rawdata_no_geneIDs,
+  groups = metadata.df$Dosage,
+  design = design,
+  sample_ID = "sampleName",  # Make sure this column exists in metadata.df
+  ct_threshold = 32,
+  ctunit = "ct",
+  Category = "Dosage",
+  Category_min = 2
+)
+
+# Report gene count
+cat("Expressed Gene Numbers:", nrow(data_DGE$counts), "\n")
+
+# Save raw DGE object
+saveRDS(data_DGE, file = file.path(RESULTS_DIR, "data_DGE_object.RDS"))
+
+# --------------------------------------------------------------------------- VOOM NORMALIZATION
+Voomdata <- voom(data_DGE, plot = FALSE)
+
+# Ensure gene IDs are retained
+rownames(Voomdata$E) <- rownames(data_DGE$counts)
+rownames(Voomdata$weights) <- rownames(data_DGE$counts)
+
+# Save voom object
+saveRDS(Voomdata, file = file.path(RESULTS_DIR, "voom_DGE_object.RDS"))
+
+```
+
+
+# pca - pre sva 
+```{r}
+# --- Load and prepare data ---
+
+# Voomdata is an EList object from limma
+# Ensure metadata.df is loaded
+Cell_annot <- metadata.df  
+Cell_annot$Dosage <- as.factor(Cell_annot$Dosage)
+Cell_annot$Donor <- as.factor(Cell_annot$Donor)
+
+
+# Extract expression matrix
+ExprMat <- Voomdata$E
+
+# Track original number of genes
+original_nrow <- nrow(ExprMat)
+
+# Remove genes with zero variance
+ExprMat <- ExprMat[apply(ExprMat, 1, function(x) sd(x) > 0), ]
+
+# Optional logging
+filtered_nrow <- nrow(ExprMat)
+cat(sprintf("Removed %d genes with zero variance out of %d (%d retained)\n",
+            original_nrow - filtered_nrow, original_nrow, filtered_nrow))
+
+# --- Perform PCA and plot ---
+
+# Save to PDF
+pdf(paste0(RESULTS_DIR, "/plots/", "voom_PCA_single.pdf"), width = 8, height = 6)
+
+# Run PCA (samples as rows)
+PCA <- prcomp(t(ExprMat), center = TRUE, scale. = TRUE)
+
+# Plot using your custom PCA_plot_single function
+print(
+  PCA_plot_single(
+    PCA,
+    plot_vector = "x",
+    PC_list = c("PC1", "PC2"), 
+    color_var = Cell_annot$Dosage,
+    color_lab = "Dosage",
+    shape_var = Cell_annot$Donor,
+    shape_lab = Cell_annot$Donor,
+    text_var = Cell_annot$Donor,
+    text_repel = TRUE,
+    plottitle = "PCA pre-SVA"
+  )$plots$PCplot
+)
+
+dev.off()
+
+```
+
+# variance partition
+```{r}
+Normdata <- Voomdata
+
+# Prepare metadata
+rownames(Cell_annot) <- Cell_annot$sampleName
+  
+# Define variables for variance partitioning
+vars <- c("Dosage", "Donor")  
+form <- paste0("~", paste(vars, collapse = "+"))
+plottitle <- paste(vars, collapse = "_")
+cat("Variance partition formula: ", form, "\n")
+
+# Run and save variance partition plot
+Plots <- VarPartPlot(
+  expr = Normdata,
+  meta = Rowname1stCol(Cell_annot, "ToName"), 
+  vars = vars,
+  plottitle = plottitle
+  )
+  
+pdf(paste0(RESULTS_DIR, "/plots/", "varPart_pre_SVA.pdf"), width = , height = 8)
+print(Plots)
+dev.off()
+
+```
+
+2. SVA 
+```{r Try to remove surrugate variables}
+library(sva)
+library(GGally)
+
+
+#Check limma manual for details on SVA analysis. 
+mod <- model.matrix(~ Dosage, Cell_annot)
+mod0 <- model.matrix(~ 1, Cell_annot)
+n.sv = num.sv(Voomdata$E,mod=mod,method="be")
+cat("Num SV:",n.sv,"\n") #2 from leek? 1 from be?
+svobj = sva(as.matrix(Voomdata),mod=mod,mod0=mod0,n.sv=n.sv)
+  
+#SVA plot, colored by donor clearly showed that the SV1 was associated with donor identity
+pdf(paste0(RESULTS_DIR,"/plots/","SVA_plot_",".pdf"),width = 8, height=7)
+print(ggpairs(data = as.data.frame(svobj$sv), aes(col=Cell_annot$Donor), #,shape=Cell_annot$Dosage),
+        lower = list(continuous = wrap("points", alpha = 0.5, size=5)))+theme_neat(15))
+dev.off()
+ 
+
+##### Now remove the SV and calculate the residual
+cat("Surrogate Variables\n")
+#Save SVs in full model
+colnames(svobj$sv) <- paste0("SV",1:n.sv)
+colnames(mod)<-gsub("treatment","",colnames(mod))
+modSv = cbind(mod,svobj$sv)
+modSv_save <- as.data.frame(modSv) 
+modSv_save <- rownames_to_column(modSv_save, 'sampleName')
+saveRDS(modSv_save, paste0(RESULTS_DIR, "SV",".RDS")) #judge_var,"_" ,
+        
+cat("Saving Residuals\n")
+#Generate residuals
+#Save SVs in null model
+mod0Sv = cbind(mod0,svobj$sv)
+  
+fit=lmFit(Voomdata, mod0Sv)
+residuals = residuals.MArrayLM(fit, Voomdata)
+residualsdf <- as.data.frame(residuals)
+residual_tosave <- residualsdf %>% rownames_to_column('gene_id')
+saveRDS(residual_tosave, paste0(RESULTS_DIR, "Residuals_",".RDS")) 
+
+    
+cat("Plot PCA of residuals")
+PCA<-prcomp(t(residuals), center = T, scale. = T)
+  
+pdf(paste0(RESULTS_DIR, "/plots/","PCA_Residual.pdf"),width = 8, height=6) #judge_var,"_" ,
+print(
+  PCA_plot_single(PCA, plot_vector = "x",PC_list = c("PC1","PC2"), 
+              color_var = Cell_annot[,"Dosage"],color_lab = "Dosage",
+              shape_var = Cell_annot$Donor,shape_lab = "Donor",
+              text_var = Cell_annot$Dosage , text_repel = T, plottitle = "Col By Donor")$plots$PCplot)
+dev.off()
+  
+#Now very well distributed by treatment
+
+cat("Variance partition plot")
+vars<-c("Dosage", "Donor")
+form <- (paste0("~", paste(vars,collapse = "+"))) 
+cat(form)
+plottitle<-paste(vars,collapse = "_")
+Plots<-VarPartPlot(expr=residuals, meta=Cell_annot, 
+    vars=vars, plottitle = plottitle)
+  
+pdf(paste0(RESULTS_DIR, "/plots/", "varPart_post_SVA.pdf"), width=5, height=4)
+print(Plots)
+dev.off()
+
+```
+
+# plot PCA using only Dosage to see if samples separate by dose
+```{r}
+cat("Plot PCA of residuals colored by Dosage only\n")
+
+PCA <- prcomp(t(residuals), center = TRUE, scale. = TRUE)
+
+pdf(paste0(RESULTS_DIR, "/plots/dose_only_PCA_Residual.pdf"), width = 8, height = 6)
+print(
+  PCA_plot_single(
+    PCA,
+    plot_vector = "x",
+    PC_list = c("PC1", "PC2"),
+    color_var = Cell_annot$Dosage,
+    color_lab = "Dosage",
+    shape_var = NULL,  # remove shape encoding
+    text_var = Cell_annot$Dosage,
+    text_repel = TRUE,
+    plottitle = "PCA of Residuals Colored by Dosage"
+  )$plots$PCplot
+)
+dev.off()
+
+```
+
+# DE using no SVA
+```{r}
+# thresholds
+# ------------------------- DE Analysis with No SVA -------------------------
+run_DE_noSVA <- function(Voomdata, Cell_annot, FC_cut = 1, FDR_cut = 0.05) {
+  design <- model.matrix(~0 + Dosage, data = Cell_annot)
+  colnames(design) <- gsub("\\(|\\)", "", colnames(design))
+  colnames(design) <- gsub("(?i)dosage", "", colnames(design), perl = TRUE)
+  colnames(design) <- make.names(colnames(design))
+
+  contrast <- limma::makeContrasts(
+    oneHundrednM = X100nM - veh,
+    oneuM        = X1uM - veh,
+    oneHundreduM = X100uM - veh,
+    levels = design
+  )
+
+  fit <- limma::lmFit(Voomdata, design)
+  fit <- limma::contrasts.fit(fit, contrast)
+  fit <- limma::eBayes(fit)
+
+  results_list <- lapply(colnames(fit$coefficients), function(contrast_name) {
+    Top <- limma::topTable(fit, coef = contrast_name, number = Inf)
+    Top$GeneID <- rownames(Top)
+
+    gene_map <- AnnotationDbi::select(
+      org.Hs.eg.db,
+      keys = Top$GeneID,
+      keytype = "ENTREZID",
+      columns = c("SYMBOL")
+    )
+
+    Top$Gene_Symbol <- gene_map$SYMBOL[match(Top$GeneID, gene_map$ENTREZID)]
+    Top$annotated <- !grepl("Y_RNA|Metazoa_SRP|\\.[1-9]", Top$Gene_Symbol)
+
+    Top$logFC[is.na(Top$logFC)] <- 0
+    Top$P.Value[is.na(Top$P.Value)] <- 1
+    Top$log10p <- -log10(Top$P.Value)
+
+    Top$Significance <- "NotSig"
+    Top$Significance[abs(Top$logFC) > FC_cut & Top$P.Value < FDR_cut] <- "Significant"
+
+    Top$Dir <- dplyr::case_when(
+      Top$logFC >= FC_cut & Top$adj.P.Val < FDR_cut & Top$annotated ~ "Up",
+      Top$logFC <= -FC_cut & Top$adj.P.Val < FDR_cut & Top$annotated ~ "Dn",
+      TRUE ~ "NotSig"
+    )
+
+    Top$Coef <- contrast_name
+    Top
+  })
+
+  names(results_list) <- colnames(fit$coefficients)
+  return(results_list)
+}
+
+
+```
+# DE w/ SVs
+```{r}
+# ------------------------- DE Analysis with SVA -------------------------
+run_DE_withSVA <- function(Voomdata, Cell_annot, svobj, FC_cut = 1, FDR_cut = 0.05) {
+  mod <- model.matrix(~0 + Dosage, data = Cell_annot)
+  colnames(mod) <- make.names(gsub("Dosage", "", colnames(mod)))
+  modSv <- cbind(mod, svobj$sv)
+
+  contrast_sv <- limma::makeContrasts(
+    oneHundrednM = X100nM - veh,
+    oneuM        = X1uM - veh,
+    oneHundreduM = X100uM - veh,
+    levels = modSv
+  )
+
+  fit_sv <- limma::lmFit(Voomdata, modSv)
+  fit_sv <- limma::contrasts.fit(fit_sv, contrast_sv)
+  fit_sv <- limma::eBayes(fit_sv)
+
+  results_list <- lapply(colnames(fit_sv$coefficients), function(contrast_name) {
+    Top <- limma::topTable(fit_sv, coef = contrast_name, number = Inf)
+    Top$GeneID <- rownames(Top)
+
+    gene_map <- AnnotationDbi::select(
+      org.Hs.eg.db,
+      keys = Top$GeneID,
+      keytype = "ENTREZID",
+      columns = c("SYMBOL")
+    )
+
+    Top$Gene_Symbol <- gene_map$SYMBOL[match(Top$GeneID, gene_map$ENTREZID)]
+    Top$annotated <- !grepl("Y_RNA|Metazoa_SRP|\\.[1-9]", Top$Gene_Symbol)
+
+    Top$logFC[is.na(Top$logFC)] <- 0
+    Top$P.Value[is.na(Top$P.Value)] <- 1
+    Top$log10p <- -log10(Top$P.Value)
+
+    Top$Significance <- "NotSig"
+    Top$Significance[abs(Top$logFC) > FC_cut & Top$P.Value < FDR_cut] <- "Significant"
+
+    Top$Dir <- dplyr::case_when(
+      Top$logFC >= FC_cut & Top$adj.P.Val < FDR_cut & Top$annotated ~ "Up",
+      Top$logFC <= -FC_cut & Top$adj.P.Val < FDR_cut & Top$annotated ~ "Dn",
+      TRUE ~ "NotSig"
+    )
+
+    Top$Coef <- contrast_name
+    Top
+  })
+
+  names(results_list) <- colnames(fit_sv$coefficients)
+  return(results_list)
+} 
+
+
+```
+# run DE w/ and w/o SVA
+```{r}
+results_list_no_sv <- run_DE_noSVA(Voomdata, Cell_annot)
+results_list_sv    <- run_DE_withSVA(Voomdata, Cell_annot, svobj)
+saveRDS(results_list_no_sv, file = paste0(RESULTS_DIR, "DGE_without_SVA_annotated_filtered.RDS"))
+saveRDS(results_list_sv, file= paste0(RESULTS_DIR, "DGE_with_SVA_annotated_filtered.RDS"))
+```
+
+
+# plot 
+```{r}
+plot_volcano_results_combined <- function(results_list, plot_label, RESULTS_DIR, FC_cut = 1, FDR_cut = 0.05) {
+  library(gridExtra)
+  library(ggplot2)
+  library(ggrepel)
+
+  plot_dir <- file.path(RESULTS_DIR, "plots")
+  dir.create(plot_dir, showWarnings = FALSE)
+
+  Plots <- list()
+  Top_list <- list()
+
+  for (Coef in names(results_list)) {
+    Top <- results_list[[Coef]]
+
+    p <- ggplot(Top, aes(x = logFC, y = log10p)) +
+      geom_point(aes(color = Significance), alpha = 0.6) +
+      scale_color_manual(values = c("NotSig" = "gray", "Significant" = "red")) +
+      labs(title = paste("Volcano plot (", plot_label, "):", Coef),
+           x = "logFC", y = "-log10(raw P.Value)") +
+      theme_bw(base_size = 12) +
+      geom_hline(yintercept = -log10(FDR_cut), linetype = "dashed", color = "black") +
+      geom_vline(xintercept = c(-FC_cut, FC_cut), linetype = "dashed", color = "black")
+
+    top_ann <- Top[Top$Significance == "Significant" & !is.na(Top$Gene_Symbol) & Top$Gene_Symbol != "", ]
+    top_ann <- head(top_ann[order(top_ann$adj.P.Val), ], 30)
+
+    if (nrow(top_ann) > 0) {
+      p <- p + geom_text_repel(
+        data = top_ann,
+        aes(label = Gene_Symbol),
+        size = 3,
+        max.overlaps = Inf,
+        box.padding = 0.3
+      )
+    }
+
+    Plots[[Coef]] <- p
+    Top_list[[Coef]] <- Top
+  }
+
+  # Save all plots to a grid-arranged PDF
+  n_cols <- 2
+  n_rows <- ceiling(length(Plots) / n_cols)
+
+  pdf(file.path(plot_dir, paste0("Volcano_ALL_", plot_label, ".pdf")), width = 8 * n_cols, height = 6 * n_rows)
+  grid.arrange(grobs = Plots, ncol = n_cols)
+  dev.off()
+
+  # Save combined DEG table
+  Top_combined <- do.call(rbind, Top_list)
+  write.table(
+    Top_combined,
+    file = file.path(RESULTS_DIR, paste0("DGE_", plot_label, "_combined.tsv")),
+    sep = "\t", quote = FALSE, row.names = FALSE
+  )
+}
+
+
+
+# wrapper functions
+plot_volcano_with_sva <- function(RESULTS_DIR, FC_cut = 1, FDR_cut = 0.05) {
+  results_file <- file.path(RESULTS_DIR, "DGE_with_SVA_annotated_filtered.RDS")
+  results_list <- readRDS(results_file)
+  plot_volcano_results_combined(results_list, plot_label = "with_SVA", RESULTS_DIR, FC_cut, FDR_cut)
+}
+
+plot_volcano_no_sva <- function(RESULTS_DIR, FC_cut = 1, FDR_cut = 0.05) {
+  results_file <- file.path(RESULTS_DIR, "DGE_without_SVA_annotated_filtered.RDS")
+  results_list <- readRDS(results_file)
+  plot_volcano_results_combined(results_list, plot_label = "no_SVA", RESULTS_DIR, FC_cut, FDR_cut)
+}
+
+##call wrapper functions
+# Plot volcano for DEGs with SVA
+plot_volcano_with_sva(RESULTS_DIR)
+
+# Plot volcano for DEGs without SVA
+plot_volcano_no_sva(RESULTS_DIR)
+
+
+
+```
+# plot heatmap across doses 
+```{r}
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+########################################################################################
+
+# make DGE object
+```{r}
+# --------------------------------------------------------------------------- DGE OBJECT CREATION
+# The DGElist holds all of the data you want to analyze including:
+#    counts, library size to normalize to, normalization factors, experimental
+#    conditions, gene annotations
+
+# format & convert to numeric
+gene_counts_aftercpm.df.numeric <- as.data.frame(subset(counts_after_cpm, select = -c(description, Chromosome,Gene_name))) #GeneID,
+head(gene_counts_aftercpm.df.numeric[,38:40])
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric[,-c(38:40)] #get rid of weird char cols
+head(gene_counts_aftercpm.df.numeric)
+
+
+#make ensembl ids rownames 
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric[!duplicated(gene_counts_aftercpm.df.numeric$GeneID), ] #remove duplicated IDs
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric[rowSums(is.na(gene_counts_aftercpm.df.numeric) | gene_counts_aftercpm.df.numeric == "") != ncol(gene_counts_aftercpm.df.numeric), ] # remove NAs & empty rows
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric[grepl("^ENSG", gene_counts_aftercpm.df.numeric$GeneID), ] # remove weird rows
+dim(gene_counts_aftercpm.df.numeric)
+rownames(gene_counts_aftercpm.df.numeric) <- gene_counts_aftercpm.df.numeric[, 1] 
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric[, -1]          
+gene_counts_aftercpm.df.numeric <- gene_counts_aftercpm.df.numeric %>% mutate_all(as.numeric)
+gene_counts_aftercpm.mtx <- as.matrix(gene_counts_aftercpm.df.numeric)
+
+#pass to DGE list
+data.dge <-  DGEList(gene_counts_aftercpm.mtx) 
+
+# add experimental condition metadata to the object
+data.dge$samples$group <- metadata.df$Dosage 
+
+## add annotation data to the dge object
+# match the annotations to the dge list object rownames
+annotations.df <- read.csv("/gpfs/gibbs/pi/huckins/ekw28/resources/gene_annotations.csv")
+annotations.df <- annotations.df[match(rownames(data.dge), annotations.df$ensembl_gene_id),]
+data.dge$genes <- annotations.df
+
+# --------------------------------------------------------------------------- TMM NORMALIZATION
+# TMM normalizes library sizes. If you do RNA seq on 2 samples and happen to get
+# better reads on one, it will have a bigger library size.
+# TMM accounts for this by defining the right library size, and then normalizing
+# all other library sizes to that one. So it may multiply libraries that are
+# too small by, say, 1.3, and those that are too large by, say, 0.8
+
+data.dge <- calcNormFactors(data.dge) 
+
+# shows how each library size was normalized
+data.dge$samples$norm.factors 
+
+# --------------------------------------------------------------------------- DESIGN MATRIX
+metadata.df$Dosage <- factor(metadata.df$Dosage)
+
+# refactor reference level (to compare against veh)
+metadata.df$Dosage <- relevel(metadata.df$Dosage, ref = '1')
+design_matrix <- model.matrix(~ 0 + Dosage + Donor, data = metadata.df)
+
+
+# --------------------------------------------------------------------------- VOOM TRANSFORM
+# voom is a limma function that transforms the data into log2cpm which is what
+# the limma package uses for RNA seq analysis. This allows your data to be
+# in the right format for limma's math. 
+data.voom <- voom(counts=data.dge, design=design_matrix, plot=FALSE) 
+
+# write voom transformed dge objects 
+write.csv(data.voom, paste0(BASE_DIR, '/dge_voom_data.csv'))
+```
+
+
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- DEFINE & RUN SVA FUNCTION
+wd <- setwd('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/4_DEG/SVA/')
+
+runSVA <- function(data.dge, meta.df, gene_counts.df, output_prefix) {
+  # remove 0 count genes
+  gene_counts.df <- gene_counts.df[rowSums(gene_counts.df > 0) > 0, ]
+  
+  mod <- model.matrix(~ Dosage, data = meta.df)
+  mod0 <- model.matrix(~ 1, data = meta.df)  #  ~ 1 for a basic null model
+  
+  # Run SVA
+  cat('Calculating # SVs & printing\n')
+  n.sv <- num.sv(gene_counts.df, mod, method="be", B = 20)
+  cat(paste("Calculated # number of SVs:", n.sv, "\n"))
+  
+  svobj <- svaseq(as.matrix(gene_counts.df), mod, mod0, n.sv=n.sv)
+  colnames(svobj$sv) <- paste0('SV', 1:n.sv)
+  
+  # Save SVs
+  modSv <- cbind(mod, svobj$sv)
+  modSv_save <- as.data.frame(modSv) %>%
+    tibble::rownames_to_column('sampleID')
+  write.table(modSv_save, file=paste0(output_prefix, '_SVA_preserve.tsv'), quote=FALSE, sep='\t', col.names=TRUE, row.names=FALSE)
+  
+  # Combine metadata with SVs
+  svobj$sv <- as.data.frame(svobj$sv)
+  meta_sv <- cbind(meta.df, svobj$sv)
+  
+  # Prepare for correlation tests
+  correlation_results <- data.frame(
+    Meta_Var = character(),
+    SV_Var = character(),
+    Estimate = numeric(),
+    P_Value = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  # Test correlations between each metadata variable and each SV
+  for (sv_var in names(svobj$sv)) {
+    for (meta_var in names(meta.df)[-1]) {  # Assuming first column is not a variable of interest (e.g., ID)
+      if(is.numeric(meta_sv[[meta_var]])) {  
+        test_result <- cor.test(meta_sv[[meta_var]], meta_sv[[sv_var]], method = "pearson")
+        correlation_results <- rbind(correlation_results, data.frame(
+          Meta_Var = meta_var,
+          SV_Var = sv_var,
+          Estimate = test_result$estimate,
+          P_Value = test_result$p.value
+        ))
+      }
+    }
+  }
+  
+  # save meta w/ SVs to csv
+  write.csv(meta_sv, file = paste0(BASE_DIR, '/', output_prefix, "_meta_w_sv.csv"), row.names = FALSE)
+  
+  # Save correlation results to a CSV file
+  write.csv(correlation_results, file = paste0(BASE_DIR, '/', output_prefix, "_correlation_results.csv"), row.names = FALSE)
+  
+}
+
+# RUN SVA 
+runSVA(data.voom, metadata.df, gene_counts_aftercpm.df.numeric, 'sema_dose_curve_SVA')
+```
+## DOSAGE KEY
+# 'A' = 1 = veh
+# 'B' = 2 =  100uM
+# 'c'= 3= 1uM 
+# 'D' = 4 = 100nM 
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- DESIGN MATRIX w/ SVs
+## add SVs not explained by meta into design matrix --> pval of SV1 isn't sig corr w/ meta, can include in design matrix
+
+#"Meta_Var","SV_Var","Estimate","P_Value"
+#"Donor","SV1",-0.218873231222033,0.199663905784757
+#"Dosage","SV1",0.214715394913387,0.208552787338819
+#"Well","SV1",0.262784239622215,0.121521924451093
+
+meta.w.sv <- read.csv(paste0(BASE_DIR, 'sema_dose_curve_SVA_meta_w_sv.csv'))
+meta.w.sv$Dosage <- as.factor(meta.w.sv$Dosage)
+meta.w.sv$Dosage <- relevel(meta.w.sv$Dosage, ref = '1')
+
+# Merge Donor into meta.w.sv to account for repeated measures
+meta.w.sv <- merge(meta.w.sv, metadata.df[, c("sampleName", "Donor")], by = "sampleName")
+
+# Factor Donor (if needed)
+#meta.w.sv$Donor <- as.factor(meta.w.sv$Donor)
+
+# Design matrix including SV1 and Dosage -- We do not include Donor here because it is handled in duplicateCorrelation
+design_matrix_sv <- model.matrix( ~ 0 + Dosage + SV1 + Well, data = meta.w.sv)
+
+# Duplicate correlation: Repeated measure donor effects
+dupCorr <- duplicateCorrelation(data.voom, design_matrix_sv, block=meta.w.sv$Donor)
+
+# Print the results of the correlation
+print(dupCorr)
+cor_consensus <- dupCorr$consensus.correlation
+print(cor_consensus) #-0.5704345
+
+
+```
+
+
+# then lm fit 
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- LM FIT
+# We have a general model that explains RNA expression and we want to fit our
+# data (now including SVs) to that model. This allows us to use limma to make contrasts
+
+data.fit <- lmFit(object=data.voom, design=design_matrix_sv, correlation = cor_consensus) 
+
+```
+
+## DOSAGE KEY
+# 'A' = 1 = veh
+# 'B' = 2 =  100uM
+# 'c'= 3= 1uM 
+# 'D' = 4 = 100nM 
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- CONTRAST MATRIX
+## make contrast to assess effects of different dosages
+
+cm_sv <-makeContrasts( 
+   oneHundred_uM_v_veh = Dosage2 - Dosage1,
+  one_uM_v_veh = Dosage3 - Dosage1,
+  oneHundred_nM_v_veh = Dosage4 - Dosage1,
+  levels=design_matrix_sv)
+
+# add contrasts to the Lmfit object. 
+data.fit <- contrasts.fit(data.fit, cm_sv)
+
+# perform bayes shrinkage to the analysis and estimate modified t and p values
+fit.eBayes <- eBayes(data.fit)
+
+```
+
+
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- GET DEGs
+DGE_oneHundred_uM_v_veh <- topTable(fit.eBayes, coef="oneHundred_uM_v_veh", n=80000)
+DGE_one_uM_v_veh <- topTable(fit.eBayes, coef="one_uM_v_veh", n=80000)
+DGE_oneHundred_nM_v_veh <- topTable(fit.eBayes, coef="oneHundred_nM_v_veh", n=80000)
+
+BASE_DIR <- sprintf('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/4_DEG/SVA/')
+
+# read in results
+DGE_oneHundred_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_uM_v_veh.csv'))
+DGE_one_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_one_uM_v_veh.csv'))
+DGE_oneHundred_nM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_nM_v_veh.csv'))
+
+
+DGE_oneHundred_uM_v_veh <- DGE_oneHundred_uM_v_veh[, !duplicated(colnames(DGE_oneHundred_uM_v_veh))]
+DGE_one_uM_v_veh <- DGE_one_uM_v_veh[, !duplicated(colnames(DGE_one_uM_v_veh))]
+DGE_oneHundred_nM_v_veh <- DGE_oneHundred_nM_v_veh[, !duplicated(colnames(DGE_oneHundred_nM_v_veh))]
+
+
+# Remove columns that contain only NA values
+DGE_oneHundred_uM_v_veh <- DGE_oneHundred_uM_v_veh[, colSums(is.na(DGE_oneHundred_uM_v_veh)) < nrow(DGE_oneHundred_uM_v_veh)]
+DGE_one_uM_v_veh <- DGE_one_uM_v_veh[, colSums(is.na(DGE_one_uM_v_veh)) < nrow(DGE_one_uM_v_veh)]
+DGE_oneHundred_nM_v_veh <- DGE_oneHundred_nM_v_veh[, colSums(is.na(DGE_oneHundred_nM_v_veh)) < nrow(DGE_oneHundred_nM_v_veh)]
+
+# rename ensemble column 
+colnames(DGE_oneHundred_uM_v_veh)[colnames(DGE_oneHundred_uM_v_veh) == "X.1"] <-'Ensembl_Gene_ID'
+colnames(DGE_one_uM_v_veh)[colnames(DGE_one_uM_v_veh) == "X.1"] <-'Ensembl_Gene_ID'
+colnames(DGE_oneHundred_nM_v_veh)[colnames(DGE_oneHundred_nM_v_veh) == "X.1"] <-'Ensembl_Gene_ID'
+
+# write out 
+write.csv(DGE_oneHundred_uM_v_veh, paste0(BASE_DIR, 'DGE_oneHundred_uM_v_veh_CLEAN.csv'))
+write.csv(DGE_one_uM_v_veh, paste0(BASE_DIR, 'DGE_one_uM_v_veh_CLEAN.csv'))
+write.csv(DGE_oneHundred_nM_v_veh, paste0(BASE_DIR, 'DGE_oneHundred_nM_v_veh_CLEAN.csv'))
+
+```
+
+```{r}
+# Load necessary library
+library(biomaRt)
+
+# Ensure the mart object is initialized
+mart <- useDataset("hsapiens_gene_ensembl", useMart("ensembl"))
+
+# Define the function to add gene names to the dataframe
+add_geneNames <- function(df) {
+  # Extract Ensembl Gene IDs from the dataframe
+  genes <- df$Ensembl_Gene_ID
+  
+  # Get gene information from biomaRt
+  G_list <- getBM(
+    filters = "ensembl_gene_id", 
+    attributes = c("ensembl_gene_id", "hgnc_symbol", "description"), 
+    values = genes, 
+    mart = mart
+  )
+  
+  # Merge the gene information back into the original dataframe by Ensembl Gene ID
+  df_with_names <- merge(df, G_list, by.x = "Ensembl_Gene_ID", by.y = "ensembl_gene_id", all.x = TRUE)
+  
+  return(df_with_names)
+}
+
+# Apply the function and assign the results to variables
+DGE_oneHundred_uM_v_veh_with_names <- add_geneNames(DGE_oneHundred_uM_v_veh)
+DGE_one_uM_v_veh_with_names <- add_geneNames(DGE_one_uM_v_veh)
+DGE_oneHundred_nM_v_veh_with_names <- add_geneNames(DGE_oneHundred_nM_v_veh)
+
+# Check the output
+head(DGE_oneHundred_uM_v_veh_with_names)
+
+# write out 
+write.csv(DGE_oneHundred_uM_v_veh_with_names, paste0(BASE_DIR, 'DGE_oneHundred_uM_v_veh_with_names_clean.csv'))
+write.csv(DGE_one_uM_v_veh_with_names, paste0(BASE_DIR, 'DGE_one_uM_v_veh_with_names_clean.csv'))
+write.csv(DGE_oneHundred_nM_v_veh_with_names, paste0(BASE_DIR, 'DGE_oneHundred_nM_v_veh_with_names_clean.csv'))
+
+
+```
+
+this works but doesn't give gene name labels
+```{r, warning=FALSE}
+# --------------------------------------------------------------------------- PLOT
+BASE_DIR <- sprintf('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/4_DEG/SVA/')
+
+# Load the necessary library
+# Install Bioconductor manager (if not already installed)
+if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+# Install EnhancedVolcano using Bioconductor
+BiocManager::install("EnhancedVolcano")
+
+library(EnhancedVolcano)
+
+# read in results
+DGE_oneHundred_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_uM_v_veh_with_names_clean.csv'))
+DGE_one_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_one_uM_v_veh_with_names_clean.csv'))
+DGE_oneHundred_nM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_nM_v_veh_with_names_clean.csv'))
+
+adj_p_threshhold <- 0.065
+
+
+## plot
+makeVolcanoPlotAndSave <- function(df, title, filename) {
+  
+  # Define the color scheme based on thresholds
+  keyvals <- ifelse(
+    df$adj.P.Val < adj_p_threshhold, 'royalblue', 'gray')  # Non-significant genes are grey, sig genes are blue
+  if (length(keyvals) != nrow(df)) {
+    stop("Mismatch between color assignments and data rows.")
+  }
+
+  # Create the volcano plot using EnhancedVolcano
+  p <- EnhancedVolcano(df,
+                       lab = df$hgnc_symbol,            # Labels for points
+                       x = 'logFC',                    # Column for log fold change
+                       y = 'P.Value',                  # Column for p-value
+                       xlim = c(min(df$logFC) - 0.5, max(df$logFC) + 0.5),
+                       ylim = c(0, max(-log10(df$P.Value)) + 0.5),
+                       title = title,
+                       pointSize = 2.0,
+                       labSize = 3.0,
+                       legendPosition = 'right',
+                       legendLabSize = 10,
+                       legendIconSize = 4.0,
+                       colCustom = keyvals,
+                       selectLab = df$hgnc_symbol[df$adj.P.Val < adj_p_threshhold],
+                       gridlines.major = TRUE,
+                       gridlines.minor = FALSE,
+                       drawConnectors = FALSE)
+
+  # Display the plot
+  print(p)
+  
+  # Save the plot
+  ggsave(filename, plot = p, width = 10, height = 8, dpi = 300)
+}
+
+
+# Example calls to the new function
+makeVolcanoPlotAndSave(DGE_oneHundred_uM_v_veh, "Sema (100uM) vs. Vehicle", "DGE_oneHundred_uM_v_veh_2.png")
+makeVolcanoPlotAndSave(DGE_one_uM_v_veh, "Sema (1uM) vs. Vehicle", "DGE_one_uM_v_veh_2.png")
+makeVolcanoPlotAndSave(DGE_oneHundred_nM_v_veh, "Sema (100nM) vs. Vehicle", "DGE_oneHundred_nM_v_veh_2.png")
+
+```
+trying using ggplot
+```{r}
+library(ggplot2)
+library(ggrepel)
+
+BASE_DIR <- sprintf('/gpfs/gibbs/pi/huckins/ekw28/bulkRNAseq/sema_dose_curve_0924/data/4_DEG/SVA/')
+
+DGE_oneHundred_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_uM_v_veh_with_names_clean.csv'))
+DGE_one_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_one_uM_v_veh_with_names_clean.csv'))
+DGE_oneHundred_nM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_nM_v_veh_with_names_clean.csv'))
+
+setwd(BASE_DIR)
+
+# 100uM vs. Vehicle
+p1 <- ggplot(DGE_oneHundred_uM_v_veh, aes(x = logFC, y = -log10(P.Value))) +
+    # Color the points based on the condition for adj.P.Val
+    geom_point(aes(color = ifelse(P.Value <= 0.05, "red", "grey")), size = 1.5, alpha = 0.4) +
+    
+    # Title and labels
+    ggtitle('100uM vs. Vehicle') +
+    labs(y = expression('-Log'[10]*' P'[Value]), x = expression('Log'[2]*' fold change')) +
+    
+    # Minimal theme
+    theme_minimal() +
+    
+    # Adjust the plot title size and position
+    theme(legend.position = "none", plot.title = element_text(size = rel(1.5), hjust = 0.5)) +
+    
+    # Add gene symbols using geom_text_repel
+    geom_text_repel(aes(label = hgnc_symbol), 
+                    size = 3, 
+                    segment.color='transparent',
+                    max.overlaps = 15,) +
+    
+    # Define custom colors
+    scale_color_manual(values = c("grey", "red"))
+
+# Display and save the 100uM plot
+print(p1)
+ggsave(paste0(BASE_DIR, "DGE_oneHundred_uM_v_veh_plot_colorByNomPVal.png", plot = p1, width = 10, height = 8, dpi = 300))
+```
+
+
+```{r, warning=FALSE}
+# 1uM vs. Vehicle
+p2 <- ggplot(DGE_one_uM_v_veh, aes(x = logFC, y = -log10(P.Value))) +
+    # Color the points based on the condition for adj.P.Val
+    geom_point(aes(color = ifelse(P.Value <= 0.05, "red", "grey")), size = 1.5, alpha = 0.4) +
+    
+    # Title and labels
+    ggtitle('1uM vs. Vehicle') +  # Updated title for 1uM
+    labs(y = expression('-Log'[10]*' P'[Value]), x = expression('Log'[2]*' fold change')) +
+    
+    # Minimal theme
+    theme_minimal() +
+    
+    # Adjust the plot title size and position
+    theme(legend.position = "none", plot.title = element_text(size = rel(1.5), hjust = 0.5)) +
+    
+    # Add gene symbols using geom_text_repel
+    geom_text_repel(aes(label = hgnc_symbol), 
+                    size = 3,
+                    segment.color='transparent',
+                    max.overlaps = 15) +
+    
+    # Define custom colors
+    scale_color_manual(values = c("grey", "red"))
+
+# Display and save the 1uM plot
+print(p2)
+ggsave(paste0(BASE_DIR, "DGE_one_uM_v_veh_plot_colorByNomPVal.png"), plot = p2, width = 10, height = 8, dpi = 300)
+```
+
+```{r, warning=FALSE}
+# 100nm vs. Vehicle
+p3 <- ggplot(DGE_oneHundred_nM_v_veh, aes(x = logFC, y = -log10(P.Value))) +
+    # Color the points based on the condition for adj.P.Val
+    geom_point(aes(color = ifelse(P.Value <= 0.05, "red", "grey")), size = 1.5, alpha = 0.4) +
+    
+    # Title and labels
+    ggtitle('100nm vs. Vehicle') +  # Updated title for 1uM
+    labs(y = expression('-Log'[10]*' P'[Value]), x = expression('Log'[2]*' fold change')) +
+    
+    # Minimal theme
+    theme_minimal() +
+    
+    # Adjust the plot title size and position
+    theme(legend.position = "none", plot.title = element_text(size = rel(1.5), hjust = 0.5)) +
+    
+    # Add gene symbols using geom_text_repel
+    geom_text_repel(aes(label = hgnc_symbol), 
+                    size = 3,
+                    segment.color='transparent',
+                    max.overlaps = 15) +
+    
+    # Define custom colors
+    scale_color_manual(values = c("grey", "red"))
+
+# Display and save the 1uM plot
+print(p3)
+ggsave(paste0(BASE_DIR, "DGE_oneHundred_nM_v_veh_plot_colorByNomPval.png"), plot = p2, width = 10, height = 8, dpi = 300)
+                       
+```
+
+## heatmaps across doses 
+```{r}
+DGE_oneHundred_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_uM_v_veh_with_names_clean.csv'))
+DGE_one_uM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_one_uM_v_veh_with_names_clean.csv'))
+DGE_oneHundred_nM_v_veh <- read.csv(paste0(BASE_DIR, '/DGE_oneHundred_nM_v_veh_with_names_clean.csv'))
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(pheatmap)
+library(purrr)
+
+
+# Load files as tibbles
+fc_100nM <- read.csv(file.path(BASE_DIR, "DGE_oneHundred_nM_v_veh_with_names_clean.csv")) %>% as_tibble()
+fc_1uM   <- read.csv(file.path(BASE_DIR, "DGE_one_uM_v_veh_with_names_clean.csv")) %>% as_tibble()
+fc_100uM <- read.csv(file.path(BASE_DIR, "DGE_oneHundred_uM_v_veh_with_names_clean.csv")) %>% as_tibble()
+
+# Function to extract gene and logFC per dose
+extract_fc <- function(df, dose_label) {
+  df %>%
+    dplyr::select(Ensembl_Gene_ID, hgnc_symbol, logFC) %>%
+    dplyr::rename(!!dose_label := logFC)
+}
+
+# Label columns
+df_100nM <- extract_fc(fc_100nM, "logFC_100nM")
+df_1uM   <- extract_fc(fc_1uM, "logFC_1uM")
+df_100uM <- extract_fc(fc_100uM, "logFC_100uM")
+
+# Merge by gene symbol
+fc_combined <- purrr::reduce(list(df_100nM, df_1uM, df_100uM), full_join, by = c("Ensembl_Gene_ID", "hgnc_symbol")) %>%
+  filter(rowSums(is.na(dplyr::select(., starts_with("logFC")))) < 3)
+
+# Normalize each row (gene) across doses
+fc_scaled <- fc_combined %>%
+  filter(!is.na(hgnc_symbol) & hgnc_symbol != "") %>%  # remove rows with NA or empty symbols
+  mutate(hgnc_symbol = make.unique(as.character(hgnc_symbol))) %>%
+  column_to_rownames("hgnc_symbol") %>%
+  dplyr::select(starts_with("logFC")) %>%
+  scale(center = TRUE, scale = TRUE)
+
+
+
+# Dose annotation for columns
+dose_annotation <- data.frame(
+  Dose = c("100nM", "1uM", "100uM")
+)
+rownames(dose_annotation) <- colnames(fc_scaled)
+
+# Colors for dose
+dose_colors <- list(Dose = c("100nM" = "#1f77b4", "1uM" = "#ff7f0e", "100uM" = "#2ca02c"))
+
+# Draw heatmap
+pheatmap(fc_scaled,
+         cluster_rows = TRUE,
+         cluster_cols = FALSE,
+         color = colorRampPalette(c("blue", "white", "red"))(100),
+         annotation_col = dose_annotation,
+         annotation_colors = dose_colors,
+         fontsize_row = 6,
+         angle_col = 45,
+         main = "Dose-Dependent DEGs (Z-score normalized)")
+
+
+```
+
+```
+
